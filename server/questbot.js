@@ -1,3 +1,5 @@
+
+import 'dotenv/config';
 import { db } from './db.js';
 import { xpToNextLevel } from './progression.js';
 
@@ -13,7 +15,10 @@ export class QuestBotError extends Error {
 
 export function getQuestBotConfig() {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  const model = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
+  const model = (
+    process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
+  ).trim() || 'gemini-3.5-flash-lite';
+
   return {
     configured: Boolean(apiKey),
     apiKey,
@@ -25,40 +30,72 @@ export function getQuestBotConfig() {
  * Builds minimal, sanitized Questly context for the authenticated user.
  * Never includes emails, passwords, session IDs, or secrets.
  */
-export function buildUserContext(userId) {
-  const profile = db.prepare(`
-    SELECT name, title, level, xp, energy, max_energy, gold, tasks_completed, best_streak, paused
-    FROM profile WHERE user_id = ?
-  `).get(userId);
+export async function buildUserContext(userId) {
+  const [profileResult, taskResult, rewardResult, achievementResult] =
+    await Promise.all([
+      db.query(
+        `SELECT name, title, level, xp, energy, max_energy, gold,
+                tasks_completed, best_streak, paused
+         FROM profile
+         WHERE user_id = $1`,
+        [userId]
+      ),
+
+      db.query(
+        `SELECT id, type, title, notes, difficulty, direction,
+                streak, completed, due_date
+         FROM tasks
+         WHERE user_id = $1
+         ORDER BY completed ASC, id DESC
+         LIMIT 40`,
+        [userId]
+      ),
+
+      db.query(
+        `SELECT title, cost, kind, times_redeemed
+         FROM rewards
+         WHERE user_id = $1
+         ORDER BY times_redeemed DESC, cost ASC
+         LIMIT 20`,
+        [userId]
+      ),
+
+      db.query(
+        `SELECT title, progress, target, unlocked
+         FROM achievements
+         WHERE user_id = $1
+         ORDER BY unlocked DESC, id ASC`,
+        [userId]
+      )
+    ]);
+
+  const profile = profileResult.rows[0];
 
   if (!profile) {
-    throw new QuestBotError('User profile not found.', 404, 'PROFILE_NOT_FOUND');
+    throw new QuestBotError(
+      'User profile not found.',
+      404,
+      'PROFILE_NOT_FOUND'
+    );
   }
 
-  const tasks = db.prepare(`
-    SELECT id, type, title, notes, difficulty, direction, streak, completed, due_date
-    FROM tasks WHERE user_id = ?
-    ORDER BY completed ASC, id DESC
-    LIMIT 40
-  `).all(userId);
+  const tasks = taskResult.rows;
+  const rewards = rewardResult.rows;
+  const achievements = achievementResult.rows;
 
-  const rewards = db.prepare(`
-    SELECT title, cost, kind, times_redeemed
-    FROM rewards WHERE user_id = ?
-    ORDER BY times_redeemed DESC, cost ASC
-    LIMIT 20
-  `).all(userId);
+  const pendingTasks = tasks.filter((task) => !task.completed);
+  const completedTasks = tasks.filter((task) => task.completed);
 
-  const achievements = db.prepare(`
-    SELECT title, progress, target, unlocked
-    FROM achievements WHERE user_id = ?
-    ORDER BY unlocked DESC, id ASC
-  `).all(userId);
+  const totalRewardsRedeemed = rewards.reduce(
+    (sum, reward) => sum + Number(reward.times_redeemed || 0),
+    0
+  );
 
-  const pendingTasks = tasks.filter((t) => !t.completed);
-  const completedTasks = tasks.filter((t) => t.completed);
-  const totalRewardsRedeemed = rewards.reduce((sum, r) => sum + (r.times_redeemed || 0), 0);
-  const goldSpentEstimate = rewards.reduce((sum, r) => sum + (r.cost * (r.times_redeemed || 0)), 0);
+  const goldSpentEstimate = rewards.reduce(
+    (sum, reward) =>
+      sum + Number(reward.cost) * Number(reward.times_redeemed || 0),
+    0
+  );
 
   return {
     adventurer: {
@@ -74,44 +111,63 @@ export function buildUserContext(userId) {
       best_streak: profile.best_streak,
       resting_mode: Boolean(profile.paused)
     },
+
     counts: {
       total_tasks: tasks.length,
       pending_tasks: pendingTasks.length,
       completed_tasks: completedTasks.length,
-      habits: tasks.filter((t) => t.type === 'habit').length,
-      dailies_pending: pendingTasks.filter((t) => t.type === 'daily').length,
-      dailies_completed: completedTasks.filter((t) => t.type === 'daily').length,
-      todos_pending: pendingTasks.filter((t) => t.type === 'todo').length,
-      todos_completed: completedTasks.filter((t) => t.type === 'todo').length,
+      habits: tasks.filter((task) => task.type === 'habit').length,
+      dailies_pending: pendingTasks.filter(
+        (task) => task.type === 'daily'
+      ).length,
+      dailies_completed: completedTasks.filter(
+        (task) => task.type === 'daily'
+      ).length,
+      todos_pending: pendingTasks.filter(
+        (task) => task.type === 'todo'
+      ).length,
+      todos_completed: completedTasks.filter(
+        (task) => task.type === 'todo'
+      ).length,
       rewards_redeemed: totalRewardsRedeemed,
       gold_spent_on_rewards: goldSpentEstimate,
-      achievements_unlocked: achievements.filter((a) => a.unlocked).length,
+      achievements_unlocked: achievements.filter(
+        (achievement) => achievement.unlocked
+      ).length,
       achievements_total: achievements.length
     },
-    pending_tasks: pendingTasks.map((t) => ({
-      type: t.type,
-      title: t.title,
-      difficulty: t.difficulty,
-      streak: t.streak,
-      due_date: t.due_date
+
+    pending_tasks: pendingTasks.map((task) => ({
+      type: task.type,
+      title: task.title,
+      difficulty: task.difficulty,
+      streak: task.streak,
+      due_date: task.due_date
     })),
-    completed_tasks: completedTasks.map((t) => ({
-      type: t.type,
-      title: t.title,
-      difficulty: t.difficulty,
-      streak: t.streak
+
+    completed_tasks: completedTasks.map((task) => ({
+      type: task.type,
+      title: task.title,
+      difficulty: task.difficulty,
+      streak: task.streak
     })),
-    achievements: achievements.map((a) => ({
-      title: a.title,
-      progress: a.progress,
-      target: a.target,
-      unlocked: Boolean(a.unlocked)
+
+    achievements: achievements.map((achievement) => ({
+      title: achievement.title,
+      progress: achievement.progress,
+      target: achievement.target,
+      unlocked: Boolean(achievement.unlocked)
     }))
   };
 }
 
-async function callGemini({ systemInstruction, contents, jsonMode = false }) {
+async function callGemini({
+  systemInstruction,
+  contents,
+  jsonMode = false
+}) {
   const { configured, apiKey, model } = getQuestBotConfig();
+
   if (!configured) {
     throw new QuestBotError(
       'QuestBot is not configured yet. Set GEMINI_API_KEY in server/.env to enable AI features.',
@@ -120,72 +176,127 @@ async function callGemini({ systemInstruction, contents, jsonMode = false }) {
     );
   }
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const endpoint =
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+
+  const timeout = setTimeout(
+    () => controller.abort(),
+    GEMINI_TIMEOUT_MS
+  );
 
   try {
     const body = {
-      systemInstruction: { parts: [{ text: systemInstruction }] },
+      systemInstruction: {
+        parts: [{ text: systemInstruction }]
+      },
       contents,
       generationConfig: {
         temperature: jsonMode ? 0.5 : 0.7,
         maxOutputTokens: 1400,
-        ...(jsonMode ? { responseMimeType: 'application/json' } : {})
+        ...(jsonMode
+          ? { responseMimeType: 'application/json' }
+          : {})
       }
     };
 
-    const res = await fetch(endpoint, {
+    const response = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json'
+      },
       body: JSON.stringify(body),
       signal: controller.signal
     });
 
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const apiMsg = data?.error?.message || `Gemini API returned status ${res.status}`;
-      throw new QuestBotError(`QuestBot AI error: ${apiMsg}`, 502, 'GEMINI_API_ERROR');
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok) {
+      const apiMessage =
+        data?.error?.message ||
+        `Gemini API returned status ${response.status}`;
+
+      throw new QuestBotError(
+        `QuestBot AI error: ${apiMessage}`,
+        502,
+        'GEMINI_API_ERROR'
+      );
     }
 
-    const text = data?.candidates?.[0]?.content?.parts
-      ?.map((p) => p.text || '')
+    const responseText = data?.candidates?.[0]?.content?.parts
+      ?.map((part) => part.text || '')
       .join('')
       .trim();
 
-    if (!text) {
-      throw new QuestBotError('QuestBot received an empty response from Gemini.', 502, 'GEMINI_EMPTY_RESPONSE');
+    if (!responseText) {
+      throw new QuestBotError(
+        'QuestBot received an empty response from Gemini.',
+        502,
+        'GEMINI_EMPTY_RESPONSE'
+      );
     }
 
     if (jsonMode) {
       try {
-        return JSON.parse(text);
+        return JSON.parse(responseText);
       } catch {
-        const cleaned = text.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-        return JSON.parse(cleaned);
+        const cleaned = responseText
+          .replace(/^```json\s*/i, '')
+          .replace(/```$/i, '')
+          .trim();
+
+        try {
+          return JSON.parse(cleaned);
+        } catch {
+          throw new QuestBotError(
+            'QuestBot returned an invalid JSON response. Please try again.',
+            502,
+            'GEMINI_INVALID_JSON'
+          );
+        }
       }
     }
 
-    return text;
-  } catch (err) {
-    if (err instanceof QuestBotError) throw err;
-    if (err.name === 'AbortError') {
-      throw new QuestBotError('QuestBot timed out waiting for Gemini. Please try again.', 504, 'GEMINI_TIMEOUT');
+    return responseText;
+  } catch (error) {
+    if (error instanceof QuestBotError) {
+      throw error;
     }
-    throw new QuestBotError('Unable to reach Gemini API. Please check your connection and try again.', 502, 'GEMINI_NETWORK_ERROR');
+
+    if (error.name === 'AbortError') {
+      throw new QuestBotError(
+        'QuestBot timed out waiting for Gemini. Please try again.',
+        504,
+        'GEMINI_TIMEOUT'
+      );
+    }
+
+    throw new QuestBotError(
+      'Unable to reach Gemini API. Please check your connection and try again.',
+      502,
+      'GEMINI_NETWORK_ERROR'
+    );
   } finally {
     clearTimeout(timeout);
   }
 }
 
+/* ---------------- Chat ---------------- */
+
 export async function chatWithQuestBot(userId, message) {
-  const ctx = buildUserContext(userId);
-  const history = db.prepare(`
-    SELECT role, content FROM questbot_messages
-    WHERE user_id = ?
-    ORDER BY id DESC
-    LIMIT 12
-  `).all(userId).reverse();
+  const ctx = await buildUserContext(userId);
+
+  const historyResult = await db.query(
+    `SELECT role, content
+     FROM questbot_messages
+     WHERE user_id = $1
+     ORDER BY id DESC
+     LIMIT 12`,
+    [userId]
+  );
+
+  const history = historyResult.rows.reverse();
 
   const systemInstruction = `You are QuestBot, a friendly, encouraging productivity companion inside Questly (a gamified task and habit app).
 Address the user by their name (${ctx.adventurer.name}).
@@ -197,34 +308,59 @@ Current Questly Context (JSON):
 ${JSON.stringify(ctx)}`;
 
   const contents = [
-    ...history.map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content }]
+    ...history.map((message) => ({
+      role: message.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: message.content }]
     })),
-    { role: 'user', parts: [{ text: message }] }
+    {
+      role: 'user',
+      parts: [{ text: message }]
+    }
   ];
 
-  const reply = await callGemini({ systemInstruction, contents, jsonMode: false });
+  const reply = await callGemini({
+    systemInstruction,
+    contents,
+    jsonMode: false
+  });
 
-  const now = new Date().toISOString();
-  const insert = db.prepare(
-    'INSERT INTO questbot_messages (user_id, role, content, created_at) VALUES (?, ?, ?, ?)'
+  const client = await db.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    await client.query(
+      `INSERT INTO questbot_messages (user_id, role, content)
+       VALUES ($1, $2, $3), ($1, $4, $5)`,
+      [userId, 'user', message, 'assistant', reply]
+    );
+
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  const messagesResult = await db.query(
+    `SELECT id, role, content, created_at
+     FROM questbot_messages
+     WHERE user_id = $1
+     ORDER BY id ASC`,
+    [userId]
   );
-  insert.run(userId, 'user', message, now);
-  insert.run(userId, 'assistant', reply, now);
 
-  const messages = db.prepare(`
-    SELECT id, role, content, created_at
-    FROM questbot_messages
-    WHERE user_id = ?
-    ORDER BY id ASC
-  `).all(userId);
-
-  return { reply, messages };
+  return {
+    reply,
+    messages: messagesResult.rows
+  };
 }
 
+/* ---------------- Daily Planner ---------------- */
+
 export async function generateDailyPlan(userId) {
-  const ctx = buildUserContext(userId);
+  const ctx = await buildUserContext(userId);
 
   const systemInstruction = `You are QuestBot, a friendly productivity planner for ${ctx.adventurer.name}.
 Read the user's actual pending and completed tasks, difficulty, and due dates.
@@ -248,15 +384,23 @@ Return ONLY valid JSON matching this schema:
   const contents = [
     {
       role: 'user',
-      parts: [{ text: `Build a realistic daily plan for ${ctx.adventurer.name} from this Questly state:\n${JSON.stringify(ctx)}` }]
+      parts: [{
+        text: `Build a realistic daily plan for ${ctx.adventurer.name} from this Questly state:\n${JSON.stringify(ctx)}`
+      }]
     }
   ];
 
-  return callGemini({ systemInstruction, contents, jsonMode: true });
+  return callGemini({
+    systemInstruction,
+    contents,
+    jsonMode: true
+  });
 }
 
+/* ---------------- Smart Quest Generator ---------------- */
+
 export async function generateSmartQuest(userId, goal) {
-  const ctx = buildUserContext(userId);
+  const ctx = await buildUserContext(userId);
   const today = new Date().toISOString().slice(0, 10);
 
   const systemInstruction = `You are QuestBot, a smart quest designer helping ${ctx.adventurer.name} break a natural-language goal into actionable Questly tasks.
@@ -282,15 +426,23 @@ Generate 4 to 7 realistic, logically sequenced tasks.`;
   const contents = [
     {
       role: 'user',
-      parts: [{ text: `Goal from ${ctx.adventurer.name}: "${goal}"` }]
+      parts: [{
+        text: `Goal from ${ctx.adventurer.name}: "${goal}"`
+      }]
     }
   ];
 
-  return callGemini({ systemInstruction, contents, jsonMode: true });
+  return callGemini({
+    systemInstruction,
+    contents,
+    jsonMode: true
+  });
 }
 
+/* ---------------- Progress Analysis ---------------- */
+
 export async function analyzeProgress(userId) {
-  const ctx = buildUserContext(userId);
+  const ctx = await buildUserContext(userId);
 
   const systemInstruction = `You are QuestBot, an encouraging progress analyst for ${ctx.adventurer.name}.
 CRITICAL: Use ONLY the actual numbers and tasks in the provided Questly JSON. Never invent statistics or claim progress not supported by the data.
@@ -306,11 +458,18 @@ Return ONLY valid JSON matching this schema:
   const contents = [
     {
       role: 'user',
-      parts: [{ text: `Analyze ${ctx.adventurer.name}'s actual Questly progress:\n${JSON.stringify(ctx)}` }]
+      parts: [{
+        text: `Analyze ${ctx.adventurer.name}'s actual Questly progress:\n${JSON.stringify(ctx)}`
+      }]
     }
   ];
 
-  const analysis = await callGemini({ systemInstruction, contents, jsonMode: true });
+  const analysis = await callGemini({
+    systemInstruction,
+    contents,
+    jsonMode: true
+  });
+
   return {
     metrics: ctx.counts,
     adventurer: ctx.adventurer,
@@ -318,8 +477,10 @@ Return ONLY valid JSON matching this schema:
   };
 }
 
+/* ---------------- Motivation Coach ---------------- */
+
 export async function getMotivationCoach(userId) {
-  const ctx = buildUserContext(userId);
+  const ctx = await buildUserContext(userId);
 
   const systemInstruction = `You are QuestBot, a warm, supportive, non-judgmental Motivation Coach for ${ctx.adventurer.name}.
 Reference their actual completed quests, pending tasks, streaks, or achievements without inventing anything.
@@ -338,9 +499,15 @@ Return ONLY valid JSON matching this schema:
   const contents = [
     {
       role: 'user',
-      parts: [{ text: `Create a personalized motivation coaching note for ${ctx.adventurer.name}:\n${JSON.stringify(ctx)}` }]
+      parts: [{
+        text: `Create a personalized motivation coaching note for ${ctx.adventurer.name}:\n${JSON.stringify(ctx)}`
+      }]
     }
   ];
 
-  return callGemini({ systemInstruction, contents, jsonMode: true });
+  return callGemini({
+    systemInstruction,
+    contents,
+    jsonMode: true
+  });
 }
